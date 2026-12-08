@@ -6,6 +6,7 @@ rust-version = "1.88"
 description = "Pick-and-choose two-way sync of home folders between two Linux machines over SSH"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/Adyansh04/hsync"
 keywords = ["sync", "rsync", "ssh", "tui"]
 categories = ["command-line-utilities"]
 
