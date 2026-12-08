@@ -1,4 +1,5 @@
 mod config;
+mod scan;
 mod side;
 mod util;
 
