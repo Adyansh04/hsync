@@ -1,5 +1,9 @@
-use super::{App, Focus, Item, Overlay, Scan};
-use crate::plan::{Action, Change, Row};
+use super::text::{fit, hints, width, wrap};
+use super::view::View;
+use super::{App, Focus, Item, Overlay};
+use crate::access::{self, Blocker};
+use crate::engine::Report;
+use crate::plan::{Action, Change, Row, Status};
 use crate::scan::Meta;
 use crate::side::Side;
 use crate::util::{ago, human_size};
@@ -10,7 +14,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Gauge, Paragraph, Wrap};
 use std::fmt::Write as _;
 
-const DIM: Style = Style::new().fg(Color::DarkGray);
+pub(super) const DIM: Style = Style::new().fg(Color::DarkGray);
+/// Colors for text and arrows: from this machine, from the other one, typed by the user.
+pub(super) const HERE: Color = Color::Green;
+pub(super) const THERE: Color = Color::Cyan;
+pub(super) const EDITED: Color = Color::Magenta;
 
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
@@ -24,13 +32,17 @@ impl App {
         let tracked: Vec<String> = self.items.iter().map(|i| i.path.clone()).collect();
         let (here, there) = (self.ctx.here(), self.ctx.there());
         match &mut self.overlay {
-            Overlay::None => {}
-            Overlay::Help => draw_help(f),
             Overlay::Diff(d) => d.draw(f),
             Overlay::Browser(b) => b.draw(f, if b.side() == Side::Local { &here } else { &there }, &tracked),
-            Overlay::Confirm => self.draw_confirm(f),
+            Overlay::Resolve(r, _) => r.draw(f),
+            _ => {}
+        }
+        match &self.overlay {
+            Overlay::Help => draw_help(f),
+            Overlay::Ask(a) => a.draw(f),
+            Overlay::Sync(d) => self.draw_sync(f, d),
             Overlay::Running(..) => self.draw_running(f),
-            Overlay::Untrack(p) => draw_ask(f, &format!("Stop tracking {p}?"), "Files on both machines stay exactly as they are."),
+            _ => {}
         }
     }
 
@@ -40,7 +52,7 @@ impl App {
             Span::raw(format!("  {} ⇄ {} ", self.ctx.here(), self.ctx.there())),
             Span::styled(format!(" via {} ({})", self.ctx.peer.label, self.ctx.peer.alias), DIM),
         ];
-        if self.pending > 0 {
+        if self.items.iter().any(|i| i.scanning) {
             let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][self.tick % 10];
             spans.push(Span::styled(format!("   {spin} working"), Style::new().fg(Color::Yellow)));
         }
@@ -89,12 +101,12 @@ impl App {
             f.render_widget(pane(" Changes ", false), area);
             return;
         };
-        let v = match &mut it.scan {
-            Scan::Ready(v) => v,
-            other => {
-                let (text, color) = match other {
-                    Scan::Failed(e) => (format!("Scan failed:\n{e}\n\nPress r to retry."), Color::Red),
-                    _ => ("scanning both machines…".into(), Color::Yellow),
+        let v = match (&it.error, &mut it.view) {
+            (None, Some(v)) => v,
+            (error, _) => {
+                let (text, color) = match error {
+                    Some(e) => (format!("Scan failed:\n{e}\n\nPress r to retry."), Color::Red),
+                    None => ("scanning both machines…".into(), Color::Yellow),
                 };
                 let block = pane(&format!(" {} ", it.path), active);
                 let inner = block.inner(area);
@@ -108,9 +120,17 @@ impl App {
         if !v.search.is_empty() || searching {
             let _ = write!(top, "· /{}{} ", v.search, if searching { "▏" } else { "" });
         }
-        let hint = if count > 0 { "· press s to sync " } else { "" };
-        let bottom = format!(" {count} selected · {} {hint}", human_size(bytes));
-        let block = pane(&top, active).title_bottom(Line::from(bottom).right_aligned());
+        let undecided = v.changes.iter().filter(|c| c.unresolved()).count();
+        let mut bottom = Line::default();
+        if undecided > 0 {
+            bottom.push_span(Span::styled(format!(" {undecided} conflict(s), n finds the next ·"), Style::new().fg(Color::Yellow)));
+        }
+        bottom.push_span(Span::raw(format!(" {count} marked · {} ", human_size(bytes))));
+        let hint = "· s to sync ";
+        if count > 0 && bottom.width() + width(hint) + 2 <= area.width as usize {
+            bottom.push_span(Span::raw(hint));
+        }
+        let block = pane(&top, active).title_bottom(bottom.right_aligned());
         let inner = block.inner(area);
         f.render_widget(block, area);
 
@@ -127,28 +147,7 @@ impl App {
         let w = inner.width as usize;
         for (n, row) in v.rows.iter().enumerate().skip(v.offset).take(h) {
             let line = match row {
-                Row::Dir { path, depth, first, last, collapsed } => {
-                    let members = &v.visible[*first..*last];
-                    let on = members.iter().filter(|&&i| v.changes[i].selected).count();
-                    let mark = if members.iter().all(|&i| v.changes[i].action == Action::None) {
-                        "[!]"
-                    } else if on == 0 {
-                        "[ ]"
-                    } else if on == members.len() {
-                        "[x]"
-                    } else {
-                        "[-]"
-                    };
-                    let name = path.rsplit('/').next().unwrap_or(path);
-                    Line::from(vec![
-                        Span::raw(format!("{}{mark} ", "  ".repeat(*depth))),
-                        Span::styled(
-                            format!("{} {name}/", if *collapsed { "▸" } else { "▾" }),
-                            Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("  {} item(s), {on} selected", members.len()), DIM),
-                    ])
-                }
+                Row::Dir { path, depth, first, last, collapsed } => folder_line(v, path, *depth, &v.visible[*first..*last], *collapsed),
                 Row::File { idx, depth } => file_line(&v.changes[*idx], *depth, w, &here, &there),
             };
             body.push(if n == v.cursor && active { line.style(Style::new().bg(Color::DarkGray)) } else { line });
@@ -157,15 +156,41 @@ impl App {
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
+        let cols = area.width.saturating_sub(1) as usize;
         let keys = match (&self.overlay, &self.focus) {
-            _ if self.searching => "type to filter · Enter keep · Esc clear",
-            (Overlay::None, Focus::Items) => {
-                "↑↓ move · Enter/Tab open · a add · x untrack · r rescan · R rescan all · s sync · ? help · q quit"
-            }
-            (Overlay::None, Focus::Changes) => {
-                "space select · → ← push/pull · > < all · x delete · u reset · Enter diff · / search · s sync · ? help"
-            }
-            _ => "",
+            _ if self.searching => hints(&["type to filter", "Enter keep", "Esc clear"], cols),
+            (Overlay::None, Focus::Items) => hints(
+                &[
+                    "↑↓ move",
+                    "Enter open",
+                    "s sync this one",
+                    "S sync all",
+                    "n next conflict",
+                    "a add",
+                    "x untrack",
+                    "r rescan",
+                    "q quit",
+                    "? help",
+                ],
+                cols,
+            ),
+            (Overlay::None, Focus::Changes) => match self.row() {
+                Some((v, Row::File { idx, .. })) if v.changes[*idx].status == Status::Conflict => {
+                    let [mine, theirs] = [format!("→ keep {}'s", self.ctx.here()), format!("← keep {}'s", self.ctx.there())];
+                    hints(&["Enter resolve", &mine, &theirs, "o sync only this", "s sync", "u undo", "? help"], cols)
+                }
+                Some((v, Row::File { idx, .. })) if v.changes[*idx].status == Status::DeleteConflict => {
+                    hints(&["Enter decide", "o sync only this", "s sync", "u undo", "? help"], cols)
+                }
+                row => {
+                    let enter = if matches!(row, Some((_, Row::Dir { .. }))) { "Enter fold" } else { "Enter diff" };
+                    hints(
+                        &["space mark", "→ ← push/pull", "o sync only this", "s sync", enter, "x delete", "> < all", "u reset", "? help"],
+                        cols,
+                    )
+                }
+            },
+            _ => String::new(),
         };
         let [k, s] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
         f.render_widget(Line::styled(format!(" {keys}"), DIM), k);
@@ -173,95 +198,92 @@ impl App {
         f.render_widget(Line::styled(format!(" {}", self.status), Style::new().fg(color)), s);
     }
 
-    fn draw_confirm(&self, f: &mut Frame) {
-        let sel = self.selected_changes();
-        let of = |a: Action| sel.iter().filter(move |(_, c)| c.action == a);
-        let count = |a: Action| of(a).count();
-        let size = |a: Action| human_size(of(a).map(|(_, c)| c.bytes()).sum());
-        let (here, there) = (self.ctx.here(), self.ctx.there());
-        let mut lines = vec![
-            Line::from(format!("Sync with {there} via {}:", self.ctx.peer.label)),
-            Line::raw(""),
-            Line::styled(
-                format!("  → copy to {there:<12} {:>6} file(s)  {}", count(Action::Push), size(Action::Push)),
-                Style::new().fg(Color::Green),
-            ),
-            Line::styled(
-                format!("  ← copy from {there:<10} {:>6} file(s)  {}", count(Action::Pull), size(Action::Pull)),
-                Style::new().fg(Color::Cyan),
-            ),
-        ];
-        let (dh, dt) = (count(Action::DeleteLocal), count(Action::DeleteRemote));
-        if dh + dt > 0 {
-            lines.push(Line::styled(format!("  ✗ delete on {here:<10} {dh:>6} file(s)"), Style::new().fg(Color::Red)));
-            lines.push(Line::styled(format!("  ✗ delete on {there:<10} {dt:>6} file(s)"), Style::new().fg(Color::Red)));
-        }
-        let conflicts = sel.iter().filter(|(_, c)| c.status.is_conflict()).count();
-        if conflicts > 0 {
-            lines.push(Line::styled(format!("  ! {conflicts} conflict(s) resolved by your choice"), Style::new().fg(Color::Yellow)));
-        }
-        lines.push(Line::raw(""));
-        lines.push(Line::styled("Replaced and deleted files are kept in ~/.local/share/hsync/backups/.", DIM));
-        lines.push(Line::raw(""));
-        let room = (f.area().height as usize).saturating_sub(lines.len() + 4).min(8);
-        let shown = if sel.len() <= room { sel.len() } else { room.saturating_sub(1) };
-        for (_, c) in sel.iter().take(shown) {
-            lines.push(Line::styled(format!("  {} {}", arrow(c.action), c.path), DIM));
-        }
-        if sel.len() > shown {
-            lines.push(Line::styled(format!("  … and {} more", sel.len() - shown), DIM));
-        }
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![
-            Span::styled(" Enter/y ", Style::new().fg(Color::Black).bg(Color::Green)),
-            Span::raw(" sync    "),
-            Span::styled(" Esc/n ", Style::new().fg(Color::Black).bg(Color::Gray)),
-            Span::raw(" cancel"),
-        ]));
-        let area = centered_fixed(f.area(), 84, lines.len() as u16 + 2);
-        f.render_widget(Clear, area);
-        let block = Block::bordered().title(" Confirm sync ").border_style(Style::new().fg(Color::Yellow));
-        f.render_widget(Paragraph::new(lines).block(block), area);
-    }
-
     fn draw_running(&self, f: &mut Frame) {
         let Overlay::Running(run) = &self.overlay else { return };
-        let area = centered_fixed(f.area(), 76, 12);
+        let cols = f.area().width.min(76);
+        let lines = match &run.done {
+            Some(Ok(r)) => self.report(r),
+            Some(Err(e)) => {
+                let mut lines = vec![Line::styled("✗ Sync stopped", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD))];
+                lines.extend(e.lines().map(Line::raw));
+                lines
+            }
+            None => vec![],
+        };
+        let mut rows: Vec<Line> = lines.iter().flat_map(|l| wrap(l, cols.saturating_sub(2) as usize, 2)).collect();
+        if !run.blockers().is_empty() {
+            let sudo = run.blockers().iter().any(|b| b.owner.is_some());
+            let label = if sudo { " make them yours with sudo, then sync     " } else { " unlock them, then sync     " };
+            rows.extend([Line::default(), Line::from(vec![key_cap("p"), Span::raw(label), key_cap("Esc"), Span::raw(" close")])]);
+        } else if run.done.is_some() {
+            rows.push(Line::styled("press any key", DIM));
+        }
+        let area = centered_fixed(f.area(), cols, (rows.len() as u16 + 2).max(8));
         f.render_widget(Clear, area);
         let block = Block::bordered().title(" Syncing ").border_style(Style::new().fg(Color::Cyan));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        if run.done.is_some() {
+            return f.render_widget(Paragraph::new(rows), inner);
+        }
+        let [phase, gauge, _, hint] =
+            Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        f.render_widget(Paragraph::new(run.phase.as_str()), phase);
+        let pct = run.percent.unwrap_or(0).min(100);
+        let bar = Gauge::default().gauge_style(Style::new().fg(Color::Cyan)).percent(pct.into()).label(format!("{pct}%  {}", run.rate));
+        f.render_widget(bar, gauge);
+        f.render_widget(Line::styled("Esc stops it; finished files stay.", DIM), hint);
+    }
+
+    fn report(&self, r: &Report) -> Vec<Line<'static>> {
+        /// Lines per list; the log has everything.
+        const SHOWN: usize = 6;
         let there = self.ctx.there();
-        let lines = match &run.done {
-            None => {
-                let [phase, gauge] = Layout::vertical([Constraint::Length(2), Constraint::Length(1)]).areas(inner);
-                f.render_widget(Paragraph::new(run.phase.as_str()), phase);
-                let pct = run.percent.unwrap_or(0).min(100);
-                let g =
-                    Gauge::default().gauge_style(Style::new().fg(Color::Cyan)).percent(pct.into()).label(format!("{pct}%  {}", run.rate));
-                f.render_widget(g, gauge);
-                return;
+        let warn = Style::new().fg(Color::Yellow);
+        let list = |lines: &mut Vec<Line<'static>>, all: Vec<String>| {
+            let more = all.len().saturating_sub(SHOWN);
+            lines.extend(all.into_iter().take(SHOWN).map(|l| Line::styled(l, warn)));
+            if more > 0 {
+                lines.push(Line::styled(format!("… and {more} more, see hsync log 1"), warn));
             }
-            Some(Ok(r)) => {
-                let mut lines = vec![
-                    Line::styled("✓ Sync finished", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
-                    Line::raw(format!("  copied {} to {there}, {} from {there} ({})", r.pushed, r.pulled, human_size(r.bytes))),
-                ];
-                if r.deleted_here + r.deleted_there > 0 {
-                    lines.push(Line::raw(format!("  removed {} here, {} there", r.deleted_here, r.deleted_there)));
-                }
-                lines.push(Line::styled(format!("  backups: ~/{}", r.backup), DIM));
-                lines.extend(r.warnings.iter().map(|w| Line::styled(format!("  ⚠ {w}"), Style::new().fg(Color::Yellow))));
-                lines.push(Line::styled("  press any key", DIM));
-                lines
-            }
-            Some(Err(e)) => vec![
-                Line::styled("✗ Sync stopped", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)),
-                Line::raw(e.as_str()),
-                Line::styled("Files copied before the error stay copied; replaced ones are in the backups. Press any key.", DIM),
-            ],
         };
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        let (title, style) = match r.failed.len() {
+            0 => ("✓ Sync finished".to_string(), Style::new().fg(Color::Green)),
+            n => (format!("! {n} file(s) could not be synced"), warn),
+        };
+        let size = if r.bytes > 0 && r.failed.is_empty() { format!(" · {}", human_size(r.bytes)) } else { String::new() };
+        let mut lines = vec![Line::from(vec![Span::styled(title, style.add_modifier(Modifier::BOLD)), Span::raw(size)])];
+        let copied = r.pushed + r.pulled;
+        let deleted = r.deleted_here + r.deleted_there;
+        if copied > 0 {
+            lines.push(Line::raw(format!("{} to {there}, {} from {there}", r.pushed, r.pulled)));
+        }
+        if r.merged > 0 {
+            lines.push(Line::raw(format!("merged {} on both machines", r.merged)));
+        }
+        if deleted > 0 {
+            lines.push(Line::raw(format!("removed {} here, {} there", r.deleted_here, r.deleted_there)));
+        }
+        if copied + r.merged + deleted > 0 {
+            lines.push(Line::styled(format!("backups: ~/{}", r.backup), DIM));
+        }
+        let others = r.failed.iter().filter(|(_, reason)| reason != access::REASON);
+        list(
+            &mut lines,
+            others.map(|(path, reason)| format!("⚠ {path}: {reason}")).chain(r.warnings.iter().map(|w| format!("⚠ {w}"))).collect(),
+        );
+        if !r.blockers.is_empty() {
+            lines.extend([Line::default(), Line::raw("You have no access to these, so what needs them was left out:")]);
+            list(&mut lines, r.blockers.iter().map(|b| self.describe_blocker(b)).collect());
+        }
+        lines
+    }
+
+    fn describe_blocker(&self, b: &Blocker) -> String {
+        let machine = if b.side == Side::Local { self.ctx.here() } else { self.ctx.there() };
+        let slash = if b.is_dir { "/" } else { "" };
+        let whose = b.owner.as_ref().map_or("yours, but locked".into(), |o| format!("belongs to {o}"));
+        format!("{machine}: {}{slash} ({whose})", b.path)
     }
 }
 
@@ -270,34 +292,43 @@ fn pane(title: &str, active: bool) -> Block<'static> {
 }
 
 fn item_summary(it: &Item) -> (String, Style) {
-    let v = match &it.scan {
-        Scan::Running => return ("scanning…".into(), Style::new().fg(Color::Yellow)),
-        Scan::Failed(_) => return ("error".into(), Style::new().fg(Color::Red)),
-        Scan::Ready(v) if v.changes.is_empty() => return ("✓ in sync".into(), Style::new().fg(Color::Green)),
-        Scan::Ready(v) => v,
+    let v = match (&it.error, &it.view) {
+        (Some(_), _) => return ("error".into(), Style::new().fg(Color::Red)),
+        (_, None) => return ("scanning…".into(), Style::new().fg(Color::Yellow)),
+        (_, Some(v)) if v.changes.is_empty() => return ("✓ in sync".into(), Style::new().fg(Color::Green)),
+        (_, Some(v)) => v,
     };
-    let n = |a: &[Action]| v.changes.iter().filter(|c| c.selected && a.contains(&c.action)).count();
+    let marked: Vec<&Change> = v.selected().collect();
+    let undecided = v.changes.iter().filter(|c| c.unresolved()).count();
     let open = v.changes.iter().filter(|c| !c.selected && c.action != Action::None).count();
-    let conflicts = v.changes.iter().filter(|c| c.status.is_conflict()).count();
-    let parts: Vec<String> = [
-        ("→", n(&[Action::Push])),
-        ("←", n(&[Action::Pull])),
-        ("✗", n(&[Action::DeleteLocal, Action::DeleteRemote])),
-        ("!", conflicts),
-        ("?", open),
-    ]
-    .iter()
-    .filter(|(_, k)| *k > 0)
-    .map(|(sym, k)| format!("{sym}{k}"))
-    .collect();
-    let color = if conflicts > 0 { Color::Yellow } else { Color::Cyan };
+    let mut parts = vec![tally(&marked)];
+    parts.extend([("!", undecided), ("?", open)].iter().filter(|(_, n)| *n > 0).map(|(sym, n)| format!("{sym}{n}")));
+    parts.retain(|p| !p.is_empty());
+    let color = if undecided > 0 { Color::Yellow } else { Color::Cyan };
     (parts.join(" "), Style::new().fg(color))
 }
 
-fn arrow(a: Action) -> &'static str {
+/// Changes per direction, like "→2 ←1 ⇄1 ✗3".
+pub(super) fn tally(changes: &[&Change]) -> String {
+    let n = |a: &[Action]| changes.iter().filter(|c| a.contains(&c.action)).count();
+    [
+        ("→", n(&[Action::Push])),
+        ("←", n(&[Action::Pull])),
+        ("⇄", n(&[Action::Merge])),
+        ("✗", n(&[Action::DeleteLocal, Action::DeleteRemote])),
+    ]
+    .iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(sym, n)| format!("{sym}{n}"))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+pub(super) fn arrow(a: Action) -> &'static str {
     match a {
         Action::Push => "→",
         Action::Pull => "←",
+        Action::Merge => "⇄",
         Action::DeleteLocal => "✗ here",
         Action::DeleteRemote => "✗ there",
         Action::None => "·",
@@ -308,11 +339,39 @@ fn short(m: &Meta) -> String {
     if m.kind == 'l' { format!("→ {}", m.link) } else { human_size(m.size) }
 }
 
+fn folder_line(v: &View, path: &str, depth: usize, members: &[usize], collapsed: bool) -> Line<'static> {
+    let members: Vec<&Change> = members.iter().map(|&i| &v.changes[i]).collect();
+    let marked: Vec<&&Change> = members.iter().filter(|c| c.selected).collect();
+    let undecided = members.iter().filter(|c| c.unresolved()).count();
+    let mark = if members.iter().all(|c| c.action == Action::None) {
+        "[!]"
+    } else if marked.is_empty() {
+        "[ ]"
+    } else if marked.len() == members.len() {
+        "[x]"
+    } else {
+        "[-]"
+    };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let bytes: u64 = marked.iter().map(|c| c.bytes()).sum();
+    let size = if bytes > 0 { format!(" · {}", human_size(bytes)) } else { String::new() };
+    let mut spans = vec![
+        Span::raw(format!("{}{mark} ", "  ".repeat(depth))),
+        Span::styled(format!("{} {name}/", if collapsed { "▸" } else { "▾" }), Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  {} item(s), {} marked{size}", members.len(), marked.len()), DIM),
+    ];
+    if undecided > 0 {
+        spans.push(Span::styled(format!(" · {undecided} conflict(s)"), Style::new().fg(Color::Yellow)));
+    }
+    Line::from(spans)
+}
+
 fn file_line(c: &Change, depth: usize, cols: usize, here: &str, there: &str) -> Line<'static> {
     let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_string();
     let color = match c.action {
-        Action::Push => Color::Green,
-        Action::Pull => Color::Cyan,
+        Action::Push => HERE,
+        Action::Pull => THERE,
+        Action::Merge => EDITED,
         Action::DeleteLocal | Action::DeleteRemote => Color::Red,
         Action::None => Color::DarkGray,
     };
@@ -324,10 +383,12 @@ fn file_line(c: &Change, depth: usize, cols: usize, here: &str, there: &str) -> 
         "[ ]"
     };
     let arrow_style = if c.selected { Style::new().fg(color).add_modifier(Modifier::BOLD) } else { DIM };
-    let status_style = match c.status {
-        s if s.is_conflict() => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        s if s.is_deletion() => Style::new().fg(Color::Red),
-        _ => DIM,
+    let warn = Style::new().fg(Color::Yellow);
+    let (label, status_style) = match c.status {
+        s if c.unresolved() => (s.label(), warn.add_modifier(Modifier::BOLD)),
+        s if s.is_conflict() => ("resolved", Style::new().fg(Color::Green)),
+        s if s.is_deletion() => (s.label(), Style::new().fg(Color::Red)),
+        s => (s.label(), DIM),
     };
     let indent = "  ".repeat(depth);
     let lead = width(&indent) + 12;
@@ -336,17 +397,33 @@ fn file_line(c: &Change, depth: usize, cols: usize, here: &str, there: &str) -> 
     let name = fit(&name, cols.saturating_sub(lead + 16 + info_w));
     let gap = cols.saturating_sub(lead + width(&name) + 15 + info_w).max(1);
     Line::from(vec![
-        Span::raw(format!("{indent}{mark} ")),
+        Span::styled(format!("{indent}{mark} "), if c.unresolved() { warn } else { Style::new() }),
         Span::styled(format!("{:<7} ", arrow(c.action)), arrow_style),
         Span::raw(name),
         Span::raw(" ".repeat(gap)),
-        Span::styled(format!("{:<14} ", c.status.label()), status_style),
-        Span::styled(info, DIM),
+        Span::styled(format!("{label:<14} "), status_style),
+        Span::styled(info, if c.unresolved() { warn } else { DIM }),
     ])
 }
 
-/// Size and age of a change, from most to least detailed.
+/// What there is to know about a change, from most to least detailed.
 fn details(c: &Change, here: &str, there: &str) -> Vec<String> {
+    let texts = |t: &[&str]| t.iter().map(ToString::to_string).collect();
+    match (c.status, c.action) {
+        (Status::TypeMismatch, _) => return texts(&["rename or remove one by hand", "fix by hand"]),
+        (Status::Conflict, Action::None) => {
+            return texts(&["changed on both · Enter to resolve", "Enter to resolve", "press Enter"]);
+        }
+        (Status::DeleteConflict, Action::None) => {
+            let (gone, kept) = if c.local.is_none() { (here, there) } else { (there, here) };
+            return vec![format!("changed on {kept}, gone on {gone} · Enter"), "Enter to decide".into(), "press Enter".into()];
+        }
+        (Status::Conflict | Status::DeleteConflict, Action::Merge) => return texts(&["merged, for both machines", "merged"]),
+        (Status::Conflict | Status::DeleteConflict, Action::Push) => return vec![format!("keeps {here}'s version"), here.into()],
+        (Status::Conflict | Status::DeleteConflict, Action::Pull) => return vec![format!("keeps {there}'s version"), there.into()],
+        (Status::DeleteConflict, _) => return texts(&["deleted on both machines", "deleted"]),
+        _ => {}
+    }
     match (&c.local, &c.remote) {
         (Some(l), Some(r)) if l.kind == 'f' && r.kind == 'f' => {
             let (who, side, t) = if l.mtime >= r.mtime { (here, "here", l.mtime) } else { (there, "there", r.mtime) };
@@ -358,28 +435,6 @@ fn details(c: &Change, here: &str, there: &str) -> Vec<String> {
         (Some(m), None) | (None, Some(m)) => vec![format!("{} · {}", short(m), ago(m.mtime)), short(m)],
         (None, None) => vec![],
     }
-}
-
-fn width(s: &str) -> usize {
-    Span::raw(s).width()
-}
-
-/// Shorten from the left to `w` columns, keeping the end of the path visible.
-fn fit(s: &str, w: usize) -> String {
-    if width(s) <= w {
-        return s.to_string();
-    }
-    let mut tail = vec![];
-    let mut used = 1;
-    for ch in s.chars().rev() {
-        let cw = width(ch.encode_utf8(&mut [0; 4]));
-        if used + cw > w {
-            break;
-        }
-        used += cw;
-        tail.push(ch);
-    }
-    format!("…{}", tail.into_iter().rev().collect::<String>())
 }
 
 pub(super) fn scroll_into_view(cursor: usize, offset: &mut usize, height: usize) {
@@ -394,21 +449,14 @@ pub(super) fn centered(r: Rect, pct_w: u16, pct_h: u16) -> Rect {
     centered_fixed(r, r.width * pct_w / 100, r.height * pct_h / 100)
 }
 
-fn centered_fixed(r: Rect, w: u16, h: u16) -> Rect {
+pub(super) fn centered_fixed(r: Rect, w: u16, h: u16) -> Rect {
     let (w, h) = (w.min(r.width), h.min(r.height));
     Rect { x: r.x + (r.width - w) / 2, y: r.y + (r.height - h) / 2, width: w, height: h }
 }
 
-fn draw_ask(f: &mut Frame, question: &str, detail: &str) {
-    let area = centered_fixed(f.area(), 70, 6);
-    f.render_widget(Clear, area);
-    let lines = vec![
-        Line::styled(question.to_string(), Style::new().add_modifier(Modifier::BOLD)),
-        Line::raw(detail.to_string()),
-        Line::raw(""),
-        Line::raw("y / Enter = yes    n / Esc = no"),
-    ];
-    f.render_widget(Paragraph::new(lines).block(Block::bordered().border_style(Style::new().fg(Color::Yellow))), area);
+/// A key to press, drawn like a key cap.
+pub(super) fn key_cap(key: &str) -> Span<'static> {
+    Span::styled(format!(" {key} "), Style::new().fg(Color::Black).bg(Color::Gray))
 }
 
 fn draw_help(f: &mut Frame) {
@@ -418,21 +466,22 @@ fn draw_help(f: &mut Frame) {
         ("  a", "add folders or files (Tab: other machine, /: filter)"),
         ("  x", "stop tracking (no files are touched)"),
         ("Changes", ""),
-        ("  space", "select / unselect (on a folder: everything in it)"),
-        ("  →  ←", "copy to the other machine / copy from it"),
-        ("  >  <", "the same for everything shown"),
+        ("  space  a", "mark / unmark one file or folder, everything shown"),
+        ("  →  ←  >  <", "copy to / from the other machine; > < for all shown"),
         ("  x", "delete the copy that exists (only for files on one side)"),
         ("  u", "back to the suggested action"),
-        ("  a", "select / unselect everything shown"),
-        ("  Enter / d", "fold a folder, or show the diff of a file"),
+        ("  Enter", "resolve a conflict, show a file's diff, fold a folder"),
+        ("  n", "go to the next conflict"),
+        ("  d  m", "show the diff, merge any two versions by hand"),
         ("  c  f  /", "fold all, cycle filter, search"),
-        ("Anywhere", ""),
-        ("  s", "review and sync everything selected"),
-        ("  r  R", "rescan this item / all items"),
+        ("Sync", ""),
+        ("  o", "only the file or folder under the cursor"),
+        ("  s  S", "what is marked in this tracked folder, in all of them"),
+        ("  r  R", "rescan this item, all items"),
         ("  q", "quit (nothing is changed unless you sync)"),
         ("", ""),
-        ("Marks", "[x] will sync  [ ] skipped  [!] can't sync (file vs folder)"),
-        ("Status", "new / changed here or there, differs (no history), CONFLICT, deleted"),
+        ("Marks", "[x] will sync  [ ] skipped  [!] needs your decision"),
+        ("Status", "differs = no history to tell who changed it"),
     ];
     let lines: Vec<Line> = rows
         .iter()
@@ -453,13 +502,6 @@ fn draw_help(f: &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fit_keeps_the_tail() {
-        assert_eq!(fit("short", 10), "short");
-        assert_eq!(fit("a/very/long/path", 8), "…ng/path");
-        assert_eq!(width(&fit("日本語のフォルダ", 7)), 7);
-    }
 
     #[test]
     fn scrolling_follows_the_cursor() {

@@ -1,4 +1,5 @@
 //! Deciding, per file, what differs and which way it should go.
+use crate::merge::Merge;
 use crate::scan::{Listing, Meta};
 use crate::util::under;
 use std::collections::{BTreeMap, HashSet};
@@ -7,9 +8,11 @@ use std::collections::{BTreeMap, HashSet};
 pub enum Action {
     Push,
     Pull,
+    /// Write the merged text to both machines.
+    Merge,
     DeleteLocal,
     DeleteRemote,
-    /// Nothing possible, e.g. a file on one machine and a folder on the other.
+    /// Not decided yet (a conflict), or nothing possible (a file here, a folder there).
     None,
 }
 
@@ -61,6 +64,8 @@ pub struct Change {
     pub suggested: Action,
     pub action: Action,
     pub selected: bool,
+    /// Picks made so far for a conflict. Applied once the action is `Merge`.
+    pub merged: Option<Merge>,
 }
 
 impl Change {
@@ -68,6 +73,7 @@ impl Change {
         match a {
             Action::Push => self.local.is_some() && self.status != Status::TypeMismatch,
             Action::Pull => self.remote.is_some() && self.status != Status::TypeMismatch,
+            Action::Merge => self.merged.as_ref().is_some_and(|m| m.undecided() == 0),
             Action::DeleteLocal => self.local.is_some() && self.remote.is_none(),
             Action::DeleteRemote => self.remote.is_some() && self.local.is_none(),
             Action::None => true,
@@ -87,11 +93,16 @@ impl Change {
         self.action = self.suggested;
         self.selected = default_selected(self.status, self.suggested);
     }
+    /// A conflict nobody has decided yet.
+    pub fn unresolved(&self) -> bool {
+        self.status.is_conflict() && self.action == Action::None
+    }
     /// Bytes this change sends over the network.
     pub fn bytes(&self) -> u64 {
         match self.action {
             Action::Push => self.local.as_ref().map_or(0, |m| m.size),
             Action::Pull => self.remote.as_ref().map_or(0, |m| m.size),
+            Action::Merge => self.merged.as_ref().and_then(Merge::text).map_or(0, |t| t.len() as u64),
             _ => 0,
         }
     }
@@ -171,7 +182,7 @@ pub fn compute(
                         match (lchanged(l), rchanged(r)) {
                             (true, false) => (Status::ChangedLocal, Action::Push),
                             (false, true) => (Status::ChangedRemote, Action::Pull),
-                            (true, true) => (Status::Conflict, newer(l, r)),
+                            (true, true) => (Status::Conflict, Action::None),
                             (false, false) => (Status::Differs, newer(l, r)),
                         }
                     } else {
@@ -181,12 +192,12 @@ pub fn compute(
                 (Some(l), None) => match rb {
                     // present there at the last sync, so it was deleted there
                     Some(_) if !lchanged(l) => (Status::DeletedRemote, Action::DeleteLocal),
-                    Some(_) => (Status::DeleteConflict, Action::Push),
+                    Some(_) => (Status::DeleteConflict, Action::None),
                     None => (Status::NewLocal, Action::Push),
                 },
                 (None, Some(r)) => match lb {
                     Some(_) if !rchanged(r) => (Status::DeletedLocal, Action::DeleteRemote),
-                    Some(_) => (Status::DeleteConflict, Action::Pull),
+                    Some(_) => (Status::DeleteConflict, Action::None),
                     None => (Status::NewRemote, Action::Pull),
                 },
                 (None, None) => continue,
@@ -200,6 +211,7 @@ pub fn compute(
             suggested,
             action: suggested,
             selected: default_selected(status, suggested),
+            merged: None,
         });
     }
     out
@@ -351,7 +363,13 @@ mod tests {
     fn both_changed_is_a_conflict_and_not_selected() {
         let b = base(&[("x", f(1, 10), f(1, 10))]);
         let c = plan(&list(&[("x", f(2, 30))]), &list(&[("x", f(3, 20))]), &b);
-        assert_eq!(one(&c, "x"), (Status::Conflict, Action::Push, false));
+        assert_eq!(one(&c, "x"), (Status::Conflict, Action::None, false));
+        assert!(c[0].unresolved());
+        let mut x = c[0].clone();
+        assert!(!x.set(Action::Merge), "nothing merged yet");
+        assert!(x.set(Action::Push) && !x.unresolved());
+        x.reset();
+        assert!(x.unresolved() && !x.selected);
     }
 
     #[test]
@@ -366,8 +384,8 @@ mod tests {
     fn deleted_on_one_side_modified_on_other_is_a_conflict() {
         let b = base(&[("x", f(1, 10), f(1, 10)), ("y", f(1, 10), f(1, 10))]);
         let c = plan(&list(&[("x", f(2, 20))]), &list(&[("y", f(2, 20))]), &b);
-        assert_eq!(one(&c, "x"), (Status::DeleteConflict, Action::Push, false));
-        assert_eq!(one(&c, "y"), (Status::DeleteConflict, Action::Pull, false));
+        assert_eq!(one(&c, "x"), (Status::DeleteConflict, Action::None, false));
+        assert_eq!(one(&c, "y"), (Status::DeleteConflict, Action::None, false));
     }
 
     #[test]

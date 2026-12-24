@@ -24,7 +24,7 @@ pub struct Peer {
     pub host: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
     Local,
     Remote,
@@ -64,10 +64,9 @@ pub fn rsync_rsh() -> String {
     format!("ssh {}", SSH_OPTS.join(" "))
 }
 
-/// Run a bash script in $HOME on either side. Args become $1, $2, ...
-pub fn run(side: Side, peer: &Peer, script: &str, args: &[String], stdin: Option<&[u8]>) -> Result<Output> {
+fn command(side: Side, peer: &Peer, script: &str, args: &[String], ssh_flags: &[&str]) -> Command {
     let script = format!("cd \"$HOME\" || exit 97\n{script}");
-    let mut cmd = match side {
+    match side {
         Side::Local => {
             let mut c = Command::new("bash");
             c.arg("-c").arg(&script).arg("hsync").args(args);
@@ -80,11 +79,21 @@ pub fn run(side: Side, peer: &Peer, script: &str, args: &[String], stdin: Option
                 remote.push_str(&sq(a));
             }
             let mut c = Command::new("ssh");
-            c.args(SSH_OPTS).arg(&peer.alias).arg(remote);
+            c.args(SSH_OPTS).args(ssh_flags).arg(&peer.alias).arg(remote);
             c
         }
-    };
-    let mut child = cmd
+    }
+}
+
+/// Run a bash script in $HOME on either side with the user's terminal, for programs that
+/// ask something. True if it succeeded.
+pub fn on_terminal(side: Side, peer: &Peer, script: &str, args: &[String]) -> Result<bool> {
+    Ok(command(side, peer, script, args, &["-qt"]).status().context("spawning bash/ssh")?.success())
+}
+
+/// Run a bash script in $HOME on either side. Args become $1, $2, ...
+pub fn run(side: Side, peer: &Peer, script: &str, args: &[String], stdin: Option<&[u8]>) -> Result<Output> {
+    let mut child = command(side, peer, script, args, &[])
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

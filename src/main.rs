@@ -1,6 +1,9 @@
+mod access;
+mod base;
 mod config;
 mod diff;
 mod engine;
+mod merge;
 mod plan;
 mod scan;
 mod side;
@@ -77,15 +80,14 @@ fn interactive(path: Option<&str>) -> Result<()> {
     let Some(p) = path else { return tui::run(ctx, state, None) };
     let inside: Vec<String> = state.items.iter().filter(|i| util::under(i, &p)).cloned().collect();
     let open = if let Some(item) = state.items.iter().find(|i| util::under(&p, i)) {
-        let note = if *item == p { String::new() } else { format!("{p} is part of the tracked {item}") };
-        (vec![item.clone()], note)
+        tui::Open { items: vec![item.clone()], note: String::new(), path: (*item != p).then_some(p) }
     } else if !inside.is_empty() {
         let note = format!("showing the {} tracked items inside {p}", inside.len());
-        (inside, note)
+        tui::Open { items: inside, note, path: None }
     } else {
         let note = state.add_item(&p).map_err(anyhow::Error::msg)?;
         state.save(&ctx.peer)?;
-        (vec![p], note)
+        tui::Open { items: vec![p], note, path: None }
     };
     tui::run(ctx, state, Some(open))
 }
@@ -117,11 +119,17 @@ fn status(path: Option<&str>) -> Result<()> {
             let a = match c.action {
                 Action::Push => "->",
                 Action::Pull => "<-",
+                Action::Merge => "<>",
                 Action::DeleteLocal => "rm-here",
                 Action::DeleteRemote => "rm-there",
                 Action::None => "--",
             };
-            println!("  {} {a:<8} {:<14} {}", if c.selected { "[x]" } else { "[ ]" }, c.status.label(), c.path);
+            let mark = match c.action {
+                Action::None => "[!]",
+                _ if c.selected => "[x]",
+                _ => "[ ]",
+            };
+            println!("  {mark} {a:<8} {:<14} {}", c.status.label(), c.path);
         }
     }
     Ok(())
@@ -142,6 +150,7 @@ fn edit_items(paths: &[String], add: bool) -> Result<()> {
             }
         } else if state.items.contains(&p) {
             state.remove_item(&p);
+            base::forget(&p);
             println!("stopped tracking {p}");
         } else if let Some(item) = state.items.iter().find(|i| util::under(&p, i)) {
             println!("skipped: {p} is part of the tracked {item}; untrack that instead");

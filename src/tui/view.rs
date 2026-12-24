@@ -1,5 +1,6 @@
 use crate::engine::ItemScan;
 use crate::plan::{Action, Change, Row, rows};
+use crate::util::under;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,7 +28,7 @@ impl Filter {
     pub fn name(self) -> &'static str {
         match self {
             Filter::All => "all",
-            Filter::Selected => "selected",
+            Filter::Selected => "marked",
             Filter::Push => "push",
             Filter::Pull => "pull",
             Filter::Delete => "deletions",
@@ -77,6 +78,66 @@ impl View {
         };
         v.rebuild();
         v
+    }
+
+    /// Take over what the user set up before a rescan: choices for files that are still the
+    /// same, folds, filter, search and the cursor. Returns the files whose picks had to go
+    /// because they changed.
+    pub fn restore(&mut self, old: View) -> Vec<String> {
+        let at = old.rows.get(old.cursor).map(|r| old.path_of(r));
+        let mut dropped = vec![];
+        let mut before = old.changes.into_iter().peekable();
+        for c in &mut self.changes {
+            while before.next_if(|o| o.path < c.path).is_some() {}
+            let Some(o) = before.next_if(|o| o.path == c.path) else { continue };
+            if (&o.local, &o.remote, o.status) == (&c.local, &c.remote, c.status) {
+                (c.action, c.selected, c.merged) = (o.action, o.selected, o.merged);
+            } else if o.merged.is_some() {
+                dropped.push(o.path);
+            }
+        }
+        (self.collapsed, self.filter, self.search) = (old.collapsed, old.filter, old.search);
+        (self.cursor, self.offset) = (old.cursor, old.offset);
+        self.rebuild();
+        if let Some(path) = at {
+            self.go_to(&path);
+        }
+        dropped
+    }
+
+    fn path_of(&self, row: &Row) -> String {
+        match row {
+            Row::File { idx, .. } => self.changes[*idx].path.clone(),
+            Row::Dir { path, .. } => format!("{}/{path}", self.root),
+        }
+    }
+
+    /// Put the cursor on `path`, or else on the first change inside it.
+    pub fn go_to(&mut self, path: &str) -> bool {
+        let find = |fits: &dyn Fn(&str) -> bool| self.rows.iter().position(|r| fits(&self.path_of(r)));
+        let row = find(&|p| p == path).or_else(|| find(&|p| under(p, path)));
+        self.cursor = row.unwrap_or(self.cursor);
+        row.is_some()
+    }
+
+    /// Move on to the next conflict without a decision, unfolding the folders it is in.
+    pub fn next_conflict(&mut self) -> bool {
+        let start = match self.rows.get(self.cursor) {
+            Some(Row::File { idx, .. }) => idx + 1,
+            Some(Row::Dir { first, .. }) => self.visible[*first],
+            None => return false,
+        };
+        let open = |i: &&usize| self.changes[**i].unresolved();
+        let next = self.visible.iter().filter(open).find(|i| **i >= start).or_else(|| self.visible.iter().find(open));
+        let Some(path) = next.map(|&i| self.changes[i].path.clone()) else { return false };
+        self.collapsed.retain(|dir| !under(&path, &format!("{}/{dir}", self.root)));
+        self.rebuild();
+        self.go_to(&path)
+    }
+
+    pub fn change_mut(&mut self, path: &str) -> Option<&mut Change> {
+        let i = self.changes.binary_search_by(|c| c.path.as_str().cmp(path)).ok()?;
+        Some(&mut self.changes[i])
     }
 
     pub fn rebuild(&mut self) {
@@ -136,5 +197,65 @@ impl View {
 
     pub fn selected(&self) -> impl Iterator<Item = &Change> {
         self.changes.iter().filter(|c| c.selected && c.action != Action::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merge::Merge;
+    use crate::plan::{Status, compute};
+    use crate::scan::{Listing, Meta};
+    use std::collections::BTreeMap;
+
+    fn scan(files: &[(&str, i64)]) -> ItemScan {
+        let meta = |mtime| Meta { kind: 'f', size: 1, mtime, link: String::new() };
+        let local: Listing = files.iter().map(|(p, t)| (p.to_string(), meta(*t))).collect();
+        let (remote, same) = (Listing::new(), HashSet::new());
+        let changes = compute(&local, &remote, &BTreeMap::new(), "me", "peer", &same);
+        ItemScan { changes, warnings: vec![], local, remote, same }
+    }
+
+    #[test]
+    fn a_rescan_keeps_choices_for_unchanged_files() {
+        let mut old = View::new("p", scan(&[("p/a/1", 1), ("p/a/2", 1), ("p/b", 1), ("p/c", 1)]));
+        old.toggle(&[0, 2]);
+        old.toggle(&[0, 2]);
+        old.toggle(&[1]);
+        for path in ["p/b", "p/c"] {
+            old.change_mut(path).unwrap().merged = Some(Merge::new(None, "x\n", "y\n"));
+        }
+        assert!(old.go_to("p/c"));
+
+        let mut new = View::new("p", scan(&[("p/0", 1), ("p/a/2", 1), ("p/b", 2), ("p/c", 1)]));
+        assert_eq!(new.restore(old), ["p/b"], "changed since: its picks are gone");
+        assert!(!new.change_mut("p/a/2").unwrap().selected);
+        assert!(new.change_mut("p/b").unwrap().merged.is_none() && new.change_mut("p/c").unwrap().merged.is_some());
+        assert_eq!(new.targets(), [3], "the cursor is still on p/c");
+    }
+
+    #[test]
+    fn next_conflict_goes_round_and_unfolds() {
+        let mut v = View::new("p", scan(&[("p/a/1", 1), ("p/a/2", 1), ("p/b/3", 1), ("p/c", 1)]));
+        assert!(!v.next_conflict());
+        for i in [1, 2] {
+            (v.changes[i].status, v.changes[i].action) = (Status::Conflict, Action::None);
+        }
+        v.fold_all();
+        for want in [1, 2, 1] {
+            assert!(v.next_conflict());
+            assert_eq!(v.targets(), [want]);
+        }
+    }
+
+    #[test]
+    fn the_cursor_stays_near_when_its_row_is_gone() {
+        let mut old = View::new("p", scan(&[("p/a", 1), ("p/b", 1), ("p/c", 1)]));
+        old.cursor = 1;
+        let mut new = View::new("p", scan(&[("p/a", 1), ("p/c", 1)]));
+        new.restore(old);
+        assert_eq!(new.cursor, 1);
+        assert!(new.go_to("p") && new.cursor == 0, "a folder leads to its first change");
+        assert!(!new.go_to("elsewhere"));
     }
 }

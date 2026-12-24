@@ -57,6 +57,10 @@ pub fn ago(mtime: i64) -> String {
     format!("{n} {unit} ago")
 }
 
+pub fn is_text(bytes: &[u8]) -> bool {
+    !bytes[..bytes.len().min(8192)].contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
 /// Split NUL-terminated fields. Non-UTF-8 fields become None so callers can skip
 /// the record rather than mangle a path.
 pub fn split_nul(bytes: &[u8]) -> Vec<Option<String>> {
